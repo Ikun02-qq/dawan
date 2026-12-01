@@ -25022,7 +25022,6 @@ local GENV = (type(getgenv) == "function" and getgenv()) or _G
 local HOLDER = (typeof(gethui) == "function" and gethui()) or game:GetService("CoreGui")
 
 local CFG = {
-	invKey = Enum.KeyCode.G,
 	zoomKey = Enum.KeyCode.Z,
 	zoomModKey = nil,   -- 缩放触发键（nil=鼠标右键，可设 Enum.KeyCode.X / Enum.UserInputType.MouseButton2）
 	zoomFov = 6,    -- 放大后的 FOV（越小越放大；默认视野 70，现在 6 ≈ 11 倍）
@@ -25243,7 +25242,7 @@ panel.Size = UDim2.fromOffset(370, 440)
 panel.BackgroundColor3 = COL.bg
 panel.BackgroundTransparency = 0.05
 panel.BorderSizePixel = 0
-panel.Visible = false
+panel.Visible = false   -- 背包查看功能已移除，面板永不显示
 panel.Parent = gui
 local pc = Instance.new("UICorner")
 pc.CornerRadius = UDim.new(0, 10)
@@ -25761,14 +25760,6 @@ local invOpen = false
 local wasInv, wasZoom = false, false
 
 RunService.RenderStepped:Connect(function()
-	local invDown = UIS:IsKeyDown(CFG.invKey)
-	if invDown and not wasInv then
-		invOpen = not invOpen
-		panel.Visible = invOpen
-		if invOpen then refreshInv() end
-	end
-	wasInv = invDown
-
 	local zoomDown = UIS:IsKeyDown(CFG.zoomKey)
 	if zoomDown ~= wasZoom then applyZoom(zoomDown) end
 	wasZoom = zoomDown
@@ -25826,11 +25817,6 @@ RunService.Heartbeat:Connect(function(dt)
 		hlAcc = 0
 		pcall(updateHighlights)
 	end
-	if not panel.Visible then return end
-	acc = acc + dt
-	if acc < 0.35 then return end
-	acc = 0
-	pcall(refreshInv)
 end)
 
 task.spawn(function()
@@ -25845,15 +25831,11 @@ local M = {
 	nearest = nearestByCrosshair,
 	refresh = refreshInv,
 	toggleInv = function()
-		invOpen = not invOpen
-		panel.Visible = invOpen
-		if invOpen then refreshInv() end
-		return invOpen
+		return false   -- 背包查看功能已移除
 	end,
 	setZoom = function(on) applyZoom(on and true or false) return zoomOn end,
 	toggleZoom = function() applyZoom(not zoomOn) return zoomOn end,
 	isZoomOn = function() return zoomOn end,
-	setInvKey = function(kc) CFG.invKey = kc end,
 	setZoomKey = function(kc) CFG.zoomKey = kc end,
 	setZoomModKey = function(k)
 		CFG.zoomModKey = k
@@ -25879,7 +25861,7 @@ local M = {
 }
 
 GENV.__DAWG_LOOTZOOM = M
-print(string.format("[战利品/缩放] 就绪 · %s 背包 · %s 缩放 · 高亮常驻", CFG.invKey.Name, CFG.zoomKey.Name))
+print(string.format("[战利品/缩放] 就绪 · %s 缩放 · 高亮常驻（背包查看已移除）", CFG.zoomKey.Name))
 return M
 
 ]=]
@@ -27077,13 +27059,6 @@ pcall(function()
 						end
 					end
 				end
-				if not __lzHas(objsUtil, "背包查看") then
-					__lzMakeToggle(objsUtil, "背包查看", function(on)
-						local m = __lzLoad()
-						if m then m.toggleInv() end
-					end)
-				end
-
 				-- 无后坐力（改 HumanoidRootPart 的 Recoil / Flinch Attribute）
 				if not __lzHas(objsUtil, "无后坐力") then
 					local __nrOn = false
