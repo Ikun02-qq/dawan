@@ -26671,6 +26671,114 @@ getgenv().__DAWG_CREWSHADOW = M
 return M
 
 ]=]
+__DAWG_MODULES["dawg/no_visor.lua"] = [=[
+--[[ 去除面罩遮挡（头盔/夜视仪/防毒面具的视野遮罩） ]]--
+-- 定位：PlayerGui.NoInsetGui.MainFrame.ScreenEffects.Visor
+-- 该容器下按头盔类型分 8 个子 Visor（AltynVisor / FastVisor / LowCutVisor / MaskaVisor /
+-- ONV9 / QuadNVG / ZShVisor / MotorcycleHelmetVisor），游戏只把当前戴的那个设 Visible=true。
+-- 做法：整容器 Visible=false，并持续压制（换头盔时游戏会重新打开）。
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+
+local M = {}
+
+local enabled = false
+local conn = nil
+local acc = 0
+local CHECK_INTERVAL = 0.2
+local lastVisor = nil
+local restored = {}   -- 记录被我们关掉的子项，关开关时还原
+
+local function getVisor()
+	local lp = Players.LocalPlayer
+	if not lp then return nil end
+	local pg = lp:FindFirstChildOfClass("PlayerGui")
+	if not pg then return nil end
+	local ng = pg:FindFirstChild("NoInsetGui")
+	if not ng then return nil end
+	local mf = ng:FindFirstChild("MainFrame")
+	if not mf then return nil end
+	local se = mf:FindFirstChild("ScreenEffects")
+	if not se then return nil end
+	return se:FindFirstChild("Visor")
+end
+
+local function suppress()
+	local v = getVisor()
+	if not v then return end
+	if v ~= lastVisor then
+		lastVisor = v
+		restored = {}
+	end
+	if v:IsA("GuiObject") and v.Visible then
+		v.Visible = false
+	end
+	for _, c in ipairs(v:GetChildren()) do
+		if c:IsA("GuiObject") and c.Visible then
+			restored[c] = true
+			c.Visible = false
+		end
+	end
+end
+
+local function release()
+	local v = getVisor()
+	if v then
+		if v:IsA("GuiObject") then v.Visible = true end
+		-- 把压掉过的子 Visor 还原，游戏只按"当前头盔"重设容器可见性，不管子项
+		for obj in pairs(restored) do
+			pcall(function()
+				if obj.Parent then obj.Visible = true end
+			end)
+		end
+	end
+	restored = {}
+	lastVisor = nil
+end
+
+function M.on()
+	if enabled then return true end
+	enabled = true
+	suppress()
+	if not conn then
+		conn = RunService.Heartbeat:Connect(function(dt)
+			if not enabled then return end
+			acc = acc + dt
+			if acc < CHECK_INTERVAL then return end
+			acc = 0
+			pcall(suppress)
+		end)
+	end
+	return true
+end
+
+function M.off()
+	enabled = false
+	if conn then
+		conn:Disconnect()
+		conn = nil
+	end
+	pcall(release)
+	return true
+end
+
+function M.toggle(v)
+	if v then return M.on() end
+	return M.off()
+end
+
+function M.isOn()
+	return enabled
+end
+
+function M.destroy()
+	M.off()
+end
+
+getgenv().__XA_NOVISOR = M
+return M
+]=]
 
 local __DAWG_RAW = "https://raw.githubusercontent.com/Ikun02-qq/dawan/main/"
 local function __dawgLoadModule(path, chunkname)
@@ -27115,6 +27223,26 @@ pcall(function()
 						end
 					end)
 					print("[XA] 无后坐力开关已就位")
+				end
+				if not __lzHas(objsUtil, "去除面罩遮挡") then
+					local __nvMod = nil
+					local function __nvGet()
+						if __nvMod then return __nvMod end
+						local ok, m = pcall(function()
+							return __dawgLoadModule("dawg/no_visor.lua", "@XA_NOVISOR")
+						end)
+						if ok and type(m) == "table" then
+							__nvMod = m
+							return m
+						end
+						return nil
+					end
+					__lzMakeToggle(objsUtil, "去除面罩遮挡", function(on)
+						local m = __nvGet()
+						if not m then return end
+						pcall(function() m.toggle(on and true or false) end)
+					end)
+					print("[XA] 去除面罩遮挡开关已就位")
 				end
 				-- 新开关插入后，按 XA 自己的公式重算 Section 高度和 Tab CanvasSize
 				local function __fixHeight()
