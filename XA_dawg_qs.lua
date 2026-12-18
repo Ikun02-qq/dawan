@@ -27202,7 +27202,8 @@ getgenv().__XA_MINEHIGHLIGHT = M
 return M
 ]==]
 __DAWG_MODULES["dawg/bullet_spawn.lua"] = [==[
---[[ 子弹发射点 v2.4
+--[[ 子弹发射点 v2.5
+	v2.5：默认不再显示光球标记（XA_SpawnMarker，showMarker=false，并清理残留），只保留弹道线 XA_BulletTrace
 	改的是「子弹本身从哪出来」：hook ReplicatedStorage.Modules.FPS.Bullet.CreateBullet，
 	把第 5 个参数（AimPart，原本是 ViewModel.Item.Offsets.AimPart）换成我们放在
 	枪口 / 自定义位置的代理件。
@@ -27215,7 +27216,7 @@ local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 
 local M = {}
-M.version = "2.4"
+M.version = "2.5"
 
 -- 重载 XA 时不重复 hook：已有存活实例就直接复用
 do
@@ -27230,7 +27231,7 @@ M.cfg = {
 	up = 0,
 	forward = 0,
 	right = 0,
-	showMarker = true,
+	showMarker = false,
 	showTrace = true,
 	traceLife = 2.5,
 	nearCam = 14,
@@ -27375,8 +27376,16 @@ function M.refresh()
 			mk.Transparency = 0.15
 			mk.CFrame = CFrame.new(sp)
 		end
-	elseif marker then
-		marker.Transparency = 1
+	else
+		if marker then marker.Transparency = 1 end
+		local cc = cam()
+		if cc then
+			for _, d in ipairs(cc:GetChildren()) do
+				if d.Name == "XA_SpawnMarker" and d:IsA("BasePart") then
+					pcall(function() d:Destroy() end)
+				end
+			end
+		end
 	end
 end
 
@@ -28499,6 +28508,523 @@ getgenv().__XA_ESPCOLOR = M
 return M
 ]==]
 
+__DAWG_MODULES["dawg/expose_trace.lua"] = [==[
+-- expose_trace.lua — 暴露部位子弹追踪（接管思路 B）v1.1
+-- 思路 B：不挂隐藏部件、不改 XA 的 cfg.AimPart；自己选目标 + 自己算暴露点，
+-- 在 __namecall 里把子弹步进射线（FPS.Bullet 栈的 workspace:Raycast）的方向改到暴露点。
+--
+-- 用法：
+--   loadstring(readfile("dawg/expose_trace.lua"))()
+--   getgenv().__XA_EXPOSETRACE.setEnabled(true/false)
+-- v1.1：开启时自动把 XA「子弹追踪」的 cfg.Enabled 关掉，并等 track_guard 摘回 raw
+--       之后再挂我们的 __namecall 钩子；关闭时恢复 XA 子弹追踪原来的开关状态。
+--       （旧版需要手动关 XA 子弹追踪，否则 XA 的钩子在下层把方向改回它自己的点。）
+--
+-- 选点规则同 expose_aim：头任一点可见 -> 头；否则任一受击部位可见 -> 离准星最近的
+-- 可见命中点；全挡 -> 不计算，方向落到目标头部中心（等同默认锁头）。
+
+local VERSION = "1.1"
+local EXIST = getgenv().__XA_EXPOSETRACE
+if type(EXIST) == "table" and EXIST.version == VERSION then
+    return EXIST
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+
+local HEAD_PARTS = { "Head", "FaceHitBox", "HeadTopHitBox" }
+local BODY_PARTS = {
+    "UpperTorso", "LowerTorso",
+    "LeftUpperArm", "LeftLowerArm", "LeftHand",
+    "RightUpperArm", "RightLowerArm", "RightHand",
+    "LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
+    "RightUpperLeg", "RightLowerLeg", "RightFoot",
+}
+
+local function v3(x, y, z) return Vector3.new(x, y, z) end
+
+local function makeSamples(full)
+    local list = { v3(0, 0, 0) }
+    local faces = {
+        v3(0.5, 0, 0), v3(-0.5, 0, 0),
+        v3(0, 0.5, 0), v3(0, -0.5, 0),
+        v3(0, 0, 0.5), v3(0, 0, -0.5),
+    }
+    for _, f in ipairs(faces) do list[#list + 1] = f end
+    if full then
+        for _, x in ipairs({ -0.5, 0.5 }) do
+            for _, y in ipairs({ -0.5, 0.5 }) do
+                for _, z in ipairs({ -0.5, 0.5 }) do
+                    list[#list + 1] = v3(x, y, z)
+                end
+            end
+        end
+    end
+    return list
+end
+local SAMPLES_HEAD = makeSamples(true)   -- 15
+local SAMPLES_BODY = makeSamples(false)  -- 7
+
+local M = {}
+M.version = VERSION
+M.cfg = {
+    enabled = false,
+    interval = 0.1,      -- 可见性校验/采样节流（秒）
+    rescan = 1.0,        -- 模型表刷新间隔（秒）
+    bodyOutset = 0.25,   -- 非头部采样点外扩距离（studs）
+}
+M.stats = {
+    ticks = 0,
+    targets = 0,
+    exposedHead = 0,
+    exposedBody = 0,
+    fallback = 0,
+    revalidated = 0,
+    headUpgrades = 0,
+    rays = 0,
+    rewrites = 0,
+    lastError = nil,
+    last = nil,
+}
+
+local enabled = false
+local hbConn = nil
+local acc = 0
+local rescanAcc = 0
+local models = {}
+local target = nil
+local rec = {}
+local aimPoint = nil
+
+-- XA 自瞄 cfg（只读 MaxDistance）
+local cfgTable, cfgTryAt = nil, 0
+local function findCfg()
+    if type(cfgTable) == "table" and rawget(cfgTable, "AimPart") ~= nil then return cfgTable end
+    local now = os.clock()
+    if now - cfgTryAt < 2 then return nil end
+    cfgTryAt = now
+    cfgTable = nil
+    local ok, gc = pcall(getgc, true)
+    if not ok or type(gc) ~= "table" then return nil end
+    for _, t in ipairs(gc) do
+        if type(t) == "table" then
+            if rawget(t, "AimPart") ~= nil and rawget(t, "LockMethod") ~= nil and rawget(t, "FovPosition") ~= nil then
+                cfgTable = t
+                return t
+            end
+        end
+    end
+    return nil
+end
+
+-- XA 子弹追踪（silent aim）cfg：开启本模块时自动把它关掉，避免下层钩子覆盖方向
+local silTable, silTryAt = nil, 0
+local savedSilOn = false
+local function findSilCfg()
+    if type(silTable) == "table" and rawget(silTable, "Method") ~= nil then return silTable end
+    local now = os.clock()
+    if now - silTryAt < 2 then return nil end
+    silTryAt = now
+    silTable = nil
+    local ok, gc = pcall(getgc, true)
+    if not ok or type(gc) ~= "table" then return nil end
+    for _, t in ipairs(gc) do
+        if type(t) == "table" then
+            local m = rawget(t, "Method")
+            if type(m) == "string" and type(rawget(t, "Enabled")) == "boolean"
+                and type(rawget(t, "HitChance")) == "number"
+                and rawget(t, "TracerOrigin") ~= nil and type(rawget(t, "Wallbang")) == "boolean" then
+                silTable = t
+                return t
+            end
+        end
+    end
+    return nil
+end
+
+local function collectModels()
+    local lp = Players.LocalPlayer
+    local ch = lp and lp.Character
+    local cam = workspace.CurrentCamera
+    local out = {}
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("Model") and d ~= ch and not (cam and d:IsDescendantOf(cam)) then
+            local h = d:FindFirstChildOfClass("Humanoid")
+            if h and h.Health > 0 and d:FindFirstChild("UpperTorso") and d:FindFirstChild("Head") then
+                out[#out + 1] = d
+            end
+        end
+    end
+    return out
+end
+
+local function makeParams(ch)
+    local p = RaycastParams.new()
+    p.FilterType = Enum.RaycastFilterType.Exclude
+    local cam = workspace.CurrentCamera
+    p.FilterDescendantsInstances = { ch, cam }
+    p.IgnoreWater = true
+    pcall(function() p.CollisionGroup = "WeaponRay" end)
+    return p
+end
+
+local function tryPoint(part, localPt, origin, params, outset)
+    local lv = v3(localPt.X * part.Size.X, localPt.Y * part.Size.Y, localPt.Z * part.Size.Z)
+    local w = part.CFrame:PointToWorldSpace(lv)
+    local aim = nil
+    if outset and outset > 0 and lv.Magnitude > 0.001 then
+        aim = w + part.CFrame:VectorToWorldSpace(lv.Unit) * outset
+    end
+    local delta = (aim or w) - origin
+    local dist = delta.Magnitude
+    if dist < 0.05 then return nil end
+    local r = workspace:Raycast(origin, delta / dist * (dist + 0.5), params)
+    if r and r.Instance == part then
+        return r, aim
+    end
+    return nil
+end
+
+local function sampleModel(model, origin, params, cam, cx, cy)
+    local bestPos, bestD, bestInst = nil, math.huge, nil
+    local function consider(part, pts, outset)
+        for _, lp in ipairs(pts) do
+            local r, aim = tryPoint(part, lp, origin, params, outset)
+            if r then
+                local pos = aim or r.Position
+                local vp, on = cam:WorldToViewportPoint(pos)
+                local d = if on then (vp.X - cx) ^ 2 + (vp.Y - cy) ^ 2 else math.huge
+                if d < bestD then
+                    bestD, bestPos, bestInst = d, pos, r.Instance
+                end
+            end
+        end
+    end
+    for _, nm in ipairs(HEAD_PARTS) do
+        local p = model:FindFirstChild(nm)
+        if p and p:IsA("BasePart") then consider(p, SAMPLES_HEAD, nil) end
+    end
+    if bestPos then return bestPos, "head", bestInst end
+    local bodyOutset = tonumber(M.cfg.bodyOutset) or 0
+    for _, nm in ipairs(BODY_PARTS) do
+        local p = model:FindFirstChild(nm)
+        if p and p:IsA("BasePart") then consider(p, SAMPLES_BODY, bodyOutset) end
+    end
+    if bestPos then return bestPos, "body", bestInst end
+    return nil
+end
+
+local function sampleHeadOnly(model, origin, params, cam, cx, cy)
+    local bestPos, bestD, bestInst = nil, math.huge, nil
+    for _, nm in ipairs(HEAD_PARTS) do
+        local p = model:FindFirstChild(nm)
+        if p and p:IsA("BasePart") then
+            for _, lp in ipairs(SAMPLES_HEAD) do
+                local r = tryPoint(p, lp, origin, params, nil)
+                if r then
+                    local vp, on = cam:WorldToViewportPoint(r.Position)
+                    local d = if on then (vp.X - cx) ^ 2 + (vp.Y - cy) ^ 2 else math.huge
+                    if d < bestD then
+                        bestD, bestPos, bestInst = d, r.Position, r.Instance
+                    end
+                end
+            end
+        end
+    end
+    return bestPos, bestInst
+end
+
+local function setExposed(r, inst, pos, kind)
+    r.partRef = inst
+    r.localpt = inst.CFrame:PointToObjectSpace(pos)
+    r.kind = kind
+end
+
+local function clearExposed(r, kind)
+    r.partRef = nil
+    r.localpt = nil
+    r.kind = kind
+end
+
+local function exposedWorld(r)
+    if r.partRef and r.localpt and r.partRef.Parent then
+        return r.partRef.CFrame:PointToWorldSpace(r.localpt)
+    end
+    return nil
+end
+
+local function pickTarget(cam, ch, maxDist)
+    local head = ch:FindFirstChild("Head")
+    local origin = (head and head.Position) or cam.CFrame.Position
+    local vs = cam.ViewportSize
+    local cx, cy = vs.X / 2, vs.Y / 2
+    local best, bestD = nil, math.huge
+    for _, m in ipairs(models) do
+        local h = m:FindFirstChildOfClass("Humanoid")
+        local hd = m:FindFirstChild("Head")
+        if h and h.Health > 0 and hd then
+            local dist = (hd.Position - origin).Magnitude
+            if dist <= maxDist then
+                local vp, on = cam:WorldToViewportPoint(hd.Position)
+                if on and vp.Z > 0 and vp.X >= -100 and vp.X <= vs.X + 100 and vp.Y >= -100 and vp.Y <= vs.Y + 100 then
+                    local d = (vp.X - cx) ^ 2 + (vp.Y - cy) ^ 2
+                    if d < bestD then bestD, best = d, m end
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function tick(dt)
+    M.stats.ticks = M.stats.ticks + 1
+    local lp = Players.LocalPlayer
+    local ch = lp.Character
+    if not ch then return end
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local head = ch:FindFirstChild("Head")
+    if not head then return end
+    local cfg = findCfg()
+    local maxDist = 1000
+    if cfg and tonumber(rawget(cfg, "MaxDistance")) then maxDist = tonumber(rawget(cfg, "MaxDistance")) end
+
+    rescanAcc = rescanAcc + dt
+    if rescanAcc >= M.cfg.rescan or #models == 0 then
+        rescanAcc = 0
+        models = collectModels()
+    end
+
+    local tgt = pickTarget(cam, ch, maxDist)
+    if tgt ~= target then
+        target = tgt
+        rec = {}
+        acc = M.cfg.interval
+    end
+    M.stats.targets = target and 1 or 0
+
+    if target then
+        local w = exposedWorld(rec)
+        local hd = target:FindFirstChild("Head")
+        aimPoint = w or (hd and hd.Position) or nil
+    else
+        aimPoint = nil
+    end
+
+    acc = acc + dt
+    if acc < M.cfg.interval then return end
+    acc = 0
+    if not target then return end
+    local h = target:FindFirstChildOfClass("Humanoid")
+    if not h or h.Health <= 0 then return end
+
+    local origin = head.Position
+    local params = makeParams(ch)
+    local vs = cam.ViewportSize
+    local cx, cy = vs.X / 2, vs.Y / 2
+
+    local still = false
+    local w = exposedWorld(rec)
+    if w then
+        local dv = w - origin
+        local dd = dv.Magnitude
+        if dd > 0.05 then
+            local r = workspace:Raycast(origin, dv / dd * (dd + 0.5), params)
+            if r and r.Instance == rec.partRef then still = true end
+        end
+    end
+
+    if still then
+        M.stats.revalidated = M.stats.revalidated + 1
+        if rec.kind == "body" then
+            local hpos, hinst = sampleHeadOnly(target, origin, params, cam, cx, cy)
+            if hpos then
+                setExposed(rec, hinst, hpos, "head")
+                M.stats.exposedHead = M.stats.exposedHead + 1
+                M.stats.headUpgrades = M.stats.headUpgrades + 1
+            end
+        end
+    else
+        local pos, kind, inst = sampleModel(target, origin, params, cam, cx, cy)
+        if pos then
+            setExposed(rec, inst, pos, kind)
+            if kind == "head" then
+                M.stats.exposedHead = M.stats.exposedHead + 1
+            else
+                M.stats.exposedBody = M.stats.exposedBody + 1
+            end
+        else
+            clearExposed(rec, "fallback")
+            M.stats.fallback = M.stats.fallback + 1
+        end
+    end
+    local hd = target:FindFirstChild("Head")
+    local w2 = exposedWorld(rec)
+    aimPoint = w2 or (hd and hd.Position) or nil
+end
+
+---------------------------------------------------------------
+-- 子弹方向改写：__namecall 拦 FPS.Bullet 栈的 workspace:Raycast
+---------------------------------------------------------------
+local rayHookActive = false
+local rayWatch, rayTopPrev = nil, nil
+local rayBusy = false
+
+local function isBulletStack()
+    local ok, st = pcall(getcallstack)
+    if not ok or type(st) ~= "table" then return false end
+    for _, f in ipairs(st) do
+        local src = f and f.source
+        if type(src) == "string" and string.find(src, "FPS.Bullet", 1, true) then return true end
+    end
+    return false
+end
+
+local function getRawNamecall()
+    local ok, mt = pcall(getrawmetatable, game)
+    if not ok or type(mt) ~= "table" then return nil end
+    local ok2, f = pcall(rawget, mt, "__namecall")
+    if ok2 then return f end
+    return nil
+end
+
+local function makeTopHandler()
+    local prevFn
+    local handler
+    handler = function(self, ...)
+        if not M.cfg.enabled then return prevFn(self, ...) end
+        if rayBusy then return prevFn(self, ...) end
+        if getnamecallmethod() ~= "Raycast" then return prevFn(self, ...) end
+        if self ~= workspace then return prevFn(self, ...) end
+        local a = table.pack(...)
+        local o, d = a[1], a[2]
+        if typeof(o) ~= "Vector3" or typeof(d) ~= "Vector3" then return prevFn(self, ...) end
+        local mag = d.Magnitude
+        if mag < 0.5 or mag > 500 then return prevFn(self, ...) end
+        if not isBulletStack() then return prevFn(self, ...) end
+        local ap = aimPoint
+        if not ap then return prevFn(self, ...) end
+        local delta = ap - o
+        local len = delta.Magnitude
+        if len < 0.05 then return prevFn(self, ...) end
+        a[2] = delta / len * mag
+        M.stats.rays = M.stats.rays + 1
+        M.stats.rewrites = M.stats.rewrites + 1
+        M.stats.last = { from = o, aim = ap, mag = mag }
+        rayBusy = true
+        local ok, res = pcall(prevFn, self, table.unpack(a, 1, a.n))
+        rayBusy = false
+        if not ok then error(res, 0) end
+        return res
+    end
+    local prev = hookmetamethod(game, "__namecall", handler)
+    prevFn = prev
+    rayTopPrev = prev
+    rayWatch = getRawNamecall()
+    return handler
+end
+
+local function installRayHook()
+    local ok, err = pcall(makeTopHandler)
+    rayHookActive = ok
+    if not ok then M.stats.lastError = tostring(err) end
+    return ok
+end
+
+local function removeRayHook()
+    if not rayHookActive then return end
+    local cur = getRawNamecall()
+    if cur ~= nil and cur == rayWatch and rayTopPrev then
+        local done = false
+        pcall(function()
+            local mt = getrawmetatable(game)
+            if mt then
+                setreadonly(mt, false)
+                rawset(mt, "__namecall", rayTopPrev)
+                setreadonly(mt, true)
+                done = true
+            end
+        end)
+        if done then
+            rayHookActive = false
+            rayTopPrev = nil
+            rayWatch = nil
+            return
+        end
+    end
+end
+
+-- 等 track_guard 把 XA 的 namecall 守卫摘回 raw 之后再挂我们的钩子（否则会被 restorefunction 一起摘掉）
+local function installAfterTrackRaw()
+    task.spawn(function()
+        local tg = getgenv().__XA_TRACKGUARD
+        for _ = 1, 24 do
+            if not enabled then return end
+            local st = nil
+            if tg and type(tg.getState) == "function" then pcall(function() st = tg.getState() end) end
+            if not (st and st.installed and st.installed ~= "raw") then break end
+            task.wait(0.05)
+        end
+        if enabled and not rayHookActive then pcall(installRayHook) end
+    end)
+end
+
+function M.setEnabled(on)
+    on = on and true or false
+    if on == enabled then return enabled end
+    if on then
+        enabled = true
+        M.cfg.enabled = true
+        acc = M.cfg.interval
+        rescanAcc = M.cfg.rescan
+        target = nil
+        rec = {}
+        aimPoint = nil
+        models = collectModels()
+        -- 自动关掉 XA「子弹追踪」，否则它在下层的钩子会覆盖我们的方向改写
+        local sil = findSilCfg()
+        if sil and rawget(sil, "Enabled") == true then
+            savedSilOn = true
+            pcall(function() sil.Enabled = false end)
+        end
+        if not rayHookActive then installAfterTrackRaw() end
+        if not hbConn then
+            hbConn = RunService.Heartbeat:Connect(function(dt)
+                local ok, err = pcall(tick, dt)
+                if not ok then M.stats.lastError = tostring(err) end
+            end)
+        end
+        return true
+    else
+        enabled = false
+        M.cfg.enabled = false
+        if hbConn then
+            pcall(function() hbConn:Disconnect() end)
+            hbConn = nil
+        end
+        pcall(removeRayHook)
+        target = nil
+        rec = {}
+        aimPoint = nil
+        -- 关闭时恢复 XA「子弹追踪」原来的开关状态
+        if savedSilOn then
+            local sil = findSilCfg()
+            if sil and rawget(sil, "Enabled") == false then
+                pcall(function() sil.Enabled = true end)
+            end
+            savedSilOn = false
+        end
+        return true
+    end
+end
+
+function M.isOn() return enabled end
+function M.toggle() return M.setEnabled(not enabled) end
+
+getgenv().__XA_EXPOSETRACE = M
+return M
+]==]
+
 local __DAWG_RAW = "https://raw.githubusercontent.com/Ikun02-qq/dawan/main/"
 local function __dawgLoadModule(path, chunkname)
 	-- 1) 内联（单文件版优先）
@@ -29087,18 +29613,27 @@ pcall(function()
 					end)
 					print("[XA] 子弹发射点开关已就位")
 				end
-				if not __lzHas(objsUtil, "上移") then
-					local function __bsOff(key, label)
-						__lzMakeSlider(objsUtil, label, -20, 20, 0, function(v)
-							local m = __bsGet()
-							if m and m.setOffset then pcall(m.setOffset, key, v) end
+				if not __lzHas(objsUtil, "暴露追踪") then
+					local __etMod = nil
+					local function __etGet()
+						if __etMod then return __etMod end
+						local ok, m = pcall(function()
+							return __dawgLoadModule("dawg/expose_trace.lua", "@XA_EXPOSETRACE")
 						end)
+						if ok and type(m) == "table" then
+							__etMod = m
+							return m
+						end
+						return nil
 					end
-					__bsOff("up", "上移")
-					__bsOff("forward", "前移")
-					__bsOff("right", "右移")
-					print("[XA] 子弹发射点偏移滑块已就位")
+					__lzMakeToggle(objsUtil, "暴露追踪", function(on)
+						local m = __etGet()
+						if not m then return end
+						pcall(function() m.setEnabled(on and true or false) end)
+					end)
+					print("[XA] 暴露追踪开关已就位")
 				end
+
 				-- 新开关插入后，按 XA 自己的公式重算 Section 高度和 Tab CanvasSize
 				local function __fixHeight()
 					-- 1) 每个 Section：36 + Objs 内容高度 + 8
