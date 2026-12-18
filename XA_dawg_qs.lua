@@ -26949,20 +26949,273 @@ end
 getgenv().__XA_NOVISOR = M
 return M
 ]==]
+__DAWG_MODULES["dawg/mine_highlight.lua"] = [==[
+--[[ 地雷高亮 v1.1
+	开关：XA 实用页「地雷高亮」（替换原「枪口发射」）
+	- 标 Workspace 里所有真地雷（三种）：Model 名为 GrenadeTrap / MON50（阔剑）/ PMN2，
+	  且其下存在可见（Transparency < 0.9）且带 Health 属性的 BasePart；NoCollision 里的隐形占位副本不标
+	- 只显示距离角色 HumanoidRootPart ≤ 200 的地雷
+	- 显示：Highlight（AlwaysOnTop 描边）+ 地雷下方 BillboardGui（只显示距离，无名字、无血条）
+	- 每 1 秒重扫一次 Workspace（新雷/被拆掉的雷都能跟上），每 0.1 秒刷新文字
+	- 默认关；关掉时销毁自己创建的全部高亮，不碰游戏原对象
+	运行时对象：getgenv().__XA_MINEHIGHLIGHT
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+
+local VERSION = "1.1"
+do
+	local prev = getgenv().__XA_MINEHIGHLIGHT
+	if type(prev) == "table" and prev.version == VERSION then
+		return prev
+	end
+end
+
+local M = {}
+M.version = VERSION
+M.cfg = {
+	enabled = false,
+	range = 200,
+	scanInterval = 1.0,
+	labelInterval = 0.1,
+}
+M.stats = { mines = 0, shown = 0, scans = 0, err = nil, types = {} }
+
+local MINE_NAMES = {
+	GrenadeTrap = true,
+	MON50 = true,
+	PMN2 = true,
+}
+
+local HIGHLIGHT_FILL = Color3.fromRGB(255, 70, 50)
+local HIGHLIGHT_OUTLINE = Color3.fromRGB(255, 205, 70)
+local TEXT_COLOR = Color3.fromRGB(255, 215, 90)
+
+local enabled = false
+local conn = nil
+local folder = nil
+local recs = {}
+local scanAcc = 0
+local labelAcc = 0
+
+local function getHolder()
+	local ok, h = pcall(function()
+		if typeof(gethui) == "function" then return gethui() end
+		return nil
+	end)
+	if ok and h then return h end
+	return game:GetService("CoreGui")
+end
+
+local function ensureFolder()
+	local holder = getHolder()
+	local old = holder:FindFirstChild("XA_MineHighlight")
+	if old then pcall(function() old:Destroy() end) end
+	local f = Instance.new("Folder")
+	f.Name = "XA_MineHighlight"
+	f.Parent = holder
+	folder = f
+	return f
+end
+
+-- 找地雷本体部件：三种雷的部件名不同（GrenadeBody / MeshPart），统一按“可见 + 带 Health 属性”识别
+local function findBody(model)
+	if not model or model.ClassName ~= "Model" then return nil end
+	if not MINE_NAMES[model.Name] then return nil end
+	for _, c in ipairs(model:GetDescendants()) do
+		if c:IsA("BasePart") and c.Transparency < 0.9 and c:GetAttribute("Health") ~= nil then
+			return c
+		end
+	end
+	return nil
+end
+
+local function destroyRec(rec)
+	for _, obj in ipairs(rec.objs) do
+		pcall(function() obj:Destroy() end)
+	end
+end
+
+local function makeRec(model, body)
+	local hl = Instance.new("Highlight")
+	hl.Name = "MineHL"
+	hl.Adornee = model
+	hl.FillColor = HIGHLIGHT_FILL
+	hl.FillTransparency = 0.7
+	hl.OutlineColor = HIGHLIGHT_OUTLINE
+	hl.OutlineTransparency = 0
+	hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	hl.Enabled = false
+	hl.Parent = folder
+
+	local bb = Instance.new("BillboardGui")
+	bb.Name = "MineBB"
+	bb.Adornee = body
+	bb.Size = UDim2.fromOffset(90, 22)
+	bb.StudsOffsetWorldSpace = Vector3.new(0, -(body.Size.Y * 0.5 + 1.5), 0)
+	bb.AlwaysOnTop = true
+	bb.MaxDistance = 1000
+	bb.LightInfluence = 0
+	bb.ResetOnSpawn = false
+	bb.Enabled = false
+	bb.Parent = folder
+
+	local label = Instance.new("TextLabel")
+	label.Name = "Txt"
+	label.BackgroundTransparency = 1
+	label.Size = UDim2.new(1, 0, 1, 0)
+	label.Font = Enum.Font.GothamBold
+	label.TextSize = 14
+	label.TextColor3 = TEXT_COLOR
+	label.TextStrokeTransparency = 0.45
+	label.Text = ""
+	label.Parent = bb
+
+	recs[model] = { model = model, body = body, hl = hl, bb = bb, label = label, objs = { hl, bb } }
+end
+
+local function scan()
+	M.stats.scans = M.stats.scans + 1
+	local list = workspace:GetDescendants()
+	local seen = {}
+	local count = 0
+	local types = {}
+	for _, d in ipairs(list) do
+		if d.ClassName == "Model" and MINE_NAMES[d.Name] then
+			local body = findBody(d)
+			if body then
+				count = count + 1
+				types[d.Name] = (types[d.Name] or 0) + 1
+				seen[d] = true
+				if not recs[d] then makeRec(d, body) end
+			end
+		end
+	end
+	for model, rec in pairs(recs) do
+		if not seen[model] then
+			destroyRec(rec)
+			recs[model] = nil
+		end
+	end
+	M.stats.mines = count
+	M.stats.types = types
+end
+
+local function updateAll()
+	local lp = Players.LocalPlayer
+	local ch = lp and lp.Character
+	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+	local origin = hrp and hrp.Position
+	local range = M.cfg.range
+	local shown = 0
+	for model, rec in pairs(recs) do
+		local body = rec.body
+		if not body or not body.Parent or not origin then
+			rec.hl.Enabled = false
+			rec.bb.Enabled = false
+		else
+			local dist = (body.Position - origin).Magnitude
+			local show = dist <= range
+			rec.hl.Enabled = show
+			rec.bb.Enabled = show
+			if show then
+				shown = shown + 1
+				rec.label.Text = string.format("%dm", math.floor(dist + 0.5))
+			end
+		end
+	end
+	M.stats.shown = shown
+end
+
+local function step(dt)
+	scanAcc = scanAcc + dt
+	if scanAcc >= M.cfg.scanInterval then
+		scanAcc = 0
+		scan()
+	end
+	labelAcc = labelAcc + dt
+	if labelAcc >= M.cfg.labelInterval then
+		labelAcc = 0
+		updateAll()
+	end
+end
+
+function M.on()
+	if enabled then return true end
+	enabled = true
+	M.cfg.enabled = true
+	recs = {}
+	scanAcc = 0
+	labelAcc = 0
+	ensureFolder()
+	scan()
+	updateAll()
+	conn = RunService.Heartbeat:Connect(function(dt)
+		if not enabled then return end
+		local ok, err = pcall(step, dt)
+		if not ok then M.stats.err = tostring(err) end
+	end)
+	return true
+end
+
+function M.off()
+	enabled = false
+	M.cfg.enabled = false
+	if conn then
+		pcall(function() conn:Disconnect() end)
+		conn = nil
+	end
+	for model, rec in pairs(recs) do
+		destroyRec(rec)
+		recs[model] = nil
+	end
+	if folder then
+		pcall(function() folder:Destroy() end)
+		folder = nil
+	end
+	M.stats.shown = 0
+	return true
+end
+
+function M.toggle(on)
+	if on then return M.on() end
+	return M.off()
+end
+
+function M.setEnabled(on)
+	return M.toggle(on and true or false)
+end
+
+function M.isOn()
+	return enabled
+end
+
+function M.destroy()
+	M.off()
+	if getgenv().__XA_MINEHIGHLIGHT == M then
+		getgenv().__XA_MINEHIGHLIGHT = nil
+	end
+end
+
+getgenv().__XA_MINEHIGHLIGHT = M
+return M
+]==]
 __DAWG_MODULES["dawg/bullet_spawn.lua"] = [==[
---[[ 子弹发射点 v2
+--[[ 子弹发射点 v2.4
 	改的是「子弹本身从哪出来」：hook ReplicatedStorage.Modules.FPS.Bullet.CreateBullet，
 	把第 5 个参数（AimPart，原本是 ViewModel.Item.Offsets.AimPart）换成我们放在
 	枪口 / 自定义位置的代理件。
 	- 起点：枪口世界坐标 + 相机空间里的 上/前/右 偏移（实时生效）
 	- 方向：沿用原始方向（把原射线整体平移到新起点），不再收敛到原准星落点
 	- 默认关，关掉时完全不碰参数、不建部件
+	- 与 XA 自带的「子弹追踪」（Silent Aim）共存：见下方 __namecall 段注释
 ]]
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 
 local M = {}
-M.version = "2.3"
+M.version = "2.4"
 
 -- 重载 XA 时不重复 hook：已有存活实例就直接复用
 do
@@ -26983,7 +27236,7 @@ M.cfg = {
 	nearCam = 14,
 }
 
-M.stats = { calls = 0, rewritten = 0, last = nil, args = nil, err = nil, bound = false, traceQ = 0, traceMade = 0, traceErr = nil }
+M.stats = { calls = 0, rewritten = 0, last = nil, args = nil, err = nil, bound = false, traceQ = 0, traceMade = 0, traceErr = nil, retops = 0, staleSkips = 0 }
 
 local hooked = false
 local orig = nil
@@ -27184,14 +27437,30 @@ end
 -- = HumanoidRootPart + 1.6（跟相机 / AimPart 都无关），所以只换
 -- CreateBullet 的 AimPart 并不能让子弹从光点出发。
 -- 这里在 __namecall 里只拦「调用栈里带 FPS.Bullet 的那条射线」，
--- 把起点换成 spawnPoint，终点保持原样（方向重算）。
+-- 把起点换成 spawnPoint，方向保持原样。
+--
+-- 与 XA 自带的「子弹追踪」（Silent Aim，同样 hook __namecall）共存：
+--   1) 谁在最外层谁先处理参数。XA 的 Raycast 包装按它收到的 origin
+--      重算方向，所以只要我们位于 XA 外层，它就会按 cacheSpawn 瞄准。
+--   2) 若 XA 的「初始化」把它的层叠到我们上面：这层 handler 发现
+--      getrawmetatable(game).__namecall ~= 自己装的值，就原样放行
+--      （不换起点，交给 XA 按原起点追踪），下个心跳看门狗把自己
+--      重新顶回最外层，下一枪起恢复按新起点追踪。
+--   3) 关闭时不再硬把 __namecall 还原成安装前的旧值（那样会把后装
+--      到我们上面的 XA 层一起摘掉）：只有当最外层还是自己时才还原，
+--      否则保留成一个透明转发层。handler 闭包各自捕获自己的 prev，
+--      被压在链下层时不会互相回指。
 --------------------------------------------------------------
 local RunService = game:GetService("RunService")
 local stepConn = nil
 local cacheSpawn = nil
 local cacheBase = nil
 local rayHookActive = false
-local ncPrev = nil
+local rayBusy = false
+local rayWatch = nil
+local rayWatchable = false
+local rayTopPrev = nil
+local rayStaleSkips = 0
 local shotSeq = 0
 local lastTraceShot = 0
 local pendingTraces = {}
@@ -27199,8 +27468,6 @@ local activeTraces = {}
 
 local function updateCache()
 	cacheSpawn = M.spawnPoint()
-	local c0 = cam()
-
 	local lp = Players.LocalPlayer
 	local ch = lp and lp.Character
 	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
@@ -27221,56 +27488,134 @@ local function isBulletStack()
 	return false
 end
 
-function M.installRayHook()
-	if rayHookActive then return true end
-	local ok = pcall(function()
-		local function handler(self, ...)
-			if M.cfg.enabled and getnamecallmethod() == "Raycast" then
-				local a = table.pack(...)
-				local o, d = a[1], a[2]
-				if typeof(o) == "Vector3" and typeof(d) == "Vector3" and cacheSpawn and cacheBase then
-					local mag = d.Magnitude
-					if mag >= 0.5 and mag <= 500 and (o - cacheBase).Magnitude < 2.5 then
-						if isBulletStack() then
-							a[1] = cacheSpawn
-							local translatedEnd = cacheSpawn + d
-							M.stats.rays = (M.stats.rays or 0) + 1
-							M.stats.lastRay = { from = o, to = cacheSpawn, endPt = translatedEnd, dir = d }
-							local res = ncPrev(self, table.unpack(a, 1, a.n))
-							if M.cfg.showTrace and lastTraceShot ~= shotSeq then
-								lastTraceShot = shotSeq
-								local hitPos = translatedEnd
-								if res and res.Position then hitPos = res.Position end
-								pendingTraces[#pendingTraces + 1] = { from = cacheSpawn, to = hitPos }
-								M.stats.traceQ = (M.stats.traceQ or 0) + 1
-							end
-							return res
-						end
-					end
-				end
-			end
-			return ncPrev(self, ...)
-		end
-		ncPrev = hookmetamethod(game, "__namecall", handler)
-	end)
-	rayHookActive = ok
-	return ok
+-- 读当前 metatable 上的 __namecall 本身（纯 Lua，不调任何 Instance 方法）
+local function getRawNamecall()
+	local ok, mt = pcall(getrawmetatable, game)
+	if not ok or type(mt) ~= "table" then return nil end
+	local ok2, f = pcall(rawget, mt, "__namecall")
+	if ok2 then return f end
+	return nil
 end
 
+-- 造一个新的最外层 handler 并装上。prevFn 由 hookmetamethod 的返回值给出，
+-- 每个 handler 闭包各自持有，旧层被压在下面时也不会回指到新层造成环。
+local function makeTopHandler()
+	local prevFn
+	local handler
+	handler = function(self, ...)
+		if not M.cfg.enabled then
+			return prevFn(self, ...)
+		end
+		if rayBusy then
+			return prevFn(self, ...)
+		end
+		if rayWatchable then
+			local top = getRawNamecall()
+			if top and top ~= rayWatch then
+				-- 有人把新的 hook 叠到了我们上面（例如 XA 的初始化）。
+				-- 这一枪方向是按旧起点算的，不能只平移起点：放行，等看门狗重顶。
+				rayStaleSkips = rayStaleSkips + 1
+				M.stats.staleSkips = rayStaleSkips
+				return prevFn(self, ...)
+			end
+		end
+		if getnamecallmethod() ~= "Raycast" then
+			return prevFn(self, ...)
+		end
+		local a = table.pack(...)
+		local o, d = a[1], a[2]
+		if typeof(o) ~= "Vector3" or typeof(d) ~= "Vector3" or not cacheSpawn or not cacheBase then
+			return prevFn(self, ...)
+		end
+		local mag = d.Magnitude
+		if mag < 0.5 or mag > 500 or (o - cacheBase).Magnitude >= 2.5 then
+			return prevFn(self, ...)
+		end
+		if not isBulletStack() then
+			return prevFn(self, ...)
+		end
+		a[1] = cacheSpawn
+		local translatedEnd = cacheSpawn + d
+		M.stats.rays = (M.stats.rays or 0) + 1
+		M.stats.lastRay = { from = o, to = cacheSpawn, endPt = translatedEnd, dir = d }
+		rayBusy = true
+		local ok, res = pcall(prevFn, self, table.unpack(a, 1, a.n))
+		rayBusy = false
+		if not ok then
+			error(res, 0)
+		end
+		if M.cfg.showTrace and lastTraceShot ~= shotSeq then
+			lastTraceShot = shotSeq
+			local hitPos = translatedEnd
+			if res and res.Position then hitPos = res.Position end
+			pendingTraces[#pendingTraces + 1] = { from = cacheSpawn, to = hitPos }
+			M.stats.traceQ = (M.stats.traceQ or 0) + 1
+		end
+		return res
+	end
+	local prev = hookmetamethod(game, "__namecall", handler)
+	prevFn = prev
+	rayTopPrev = prev
+	rayWatch = getRawNamecall()
+	rayWatchable = rayWatch ~= nil
+	M.stats.rayWatchable = rayWatchable
+	return handler
+end
+
+-- 看门狗：当前 metatable 上的 __namecall 不是我们装的那个了，就重新顶到最外层。
+local function ensureRayTop()
+	if not rayHookActive then return false end
+	if not rayWatchable then return true end
+	local cur = getRawNamecall()
+	if cur == nil or cur == rayWatch then return true end
+	local ok, err = pcall(makeTopHandler)
+	if ok then
+		M.stats.retops = (M.stats.retops or 0) + 1
+		return true
+	end
+	M.stats.rayHookErr = tostring(err)
+	return false
+end
+
+function M.installRayHook()
+	if not rayHookActive then
+		local ok, err = pcall(makeTopHandler)
+		rayHookActive = ok
+		if not ok then M.stats.rayHookErr = tostring(err) end
+		return ok
+	end
+	-- 已经装过：可能被别的脚本（如 XA 的初始化）压在下面，确保仍在最外层
+	return ensureRayTop()
+end
+
+-- 停用改写：enabled 置 false 后 handler 就是透明转发。
+-- 只有在「最外层就是自己」时才把 metatable 还原回安装前的上一层；
+-- 被压在别的 hook（比如 XA 子弹追踪）下面时保留这一层，避免把对方一起摘掉。
 function M.removeRayHook()
 	if not rayHookActive then return end
-	if ncPrev then
-		pcall(function()
-			local mt = getrawmetatable(game)
-			if mt then
-				setreadonly(mt, false)
-				mt.__namecall = ncPrev
-				setreadonly(mt, true)
+	if rayWatchable and rayWatch then
+		local cur = getRawNamecall()
+		if cur ~= nil and cur == rayWatch and rayTopPrev then
+			local done = false
+			pcall(function()
+				local mt = getrawmetatable(game)
+				if mt then
+					setreadonly(mt, false)
+					rawset(mt, "__namecall", rayTopPrev)
+					setreadonly(mt, true)
+					done = true
+				end
+			end)
+			if done then
+				rayHookActive = false
+				rayTopPrev = nil
+				rayWatch = nil
+				rayWatchable = false
+				return
 			end
-		end)
+		end
 	end
-	ncPrev = nil
-	rayHookActive = false
+	-- 被压在下面（或读不到 metatable）：保留透明转发层
 end
 
 local function makeTrace(fromPos, toPos)
@@ -27349,6 +27694,7 @@ local function startLoop()
 	if stepConn then return end
 	stepConn = RunService.Heartbeat:Connect(function()
 		if not M.cfg.enabled then return end
+		pcall(ensureRayTop)
 		pcall(updateCache)
 		pcall(M.refresh)
 		pcall(processTraces)
@@ -27455,6 +27801,330 @@ getgenv().__XA_BULLETSPAWN = M
 
 return M
 ]==]
+__DAWG_MODULES["dawg/track_guard.lua"] = [==[
+--[[ 子弹追踪加速旁路（track_guard）v1.1
+
+	背景：XA「子弹追踪」点「初始化」时一次性挂上 2 个全局元方法钩子
+	      （__namecall / __index）和 7 个 C 函数钩子（Ray.new / workspace.Raycast /
+	      FindPartOnRay / FindPartOnRayWithIgnoreList / FindPartOnRayWithWhitelist /
+	      Camera.ScreenPointToRay / Camera.ViewportPointToRay）。
+	      即使「开关」是关的，每次游戏内 namecall / index 调用都会进入 XA 的
+	      2497 块展平状态机，导致帧率掉约 100fps。
+
+	本模块不改 XA 本体：检测到「初始化」钩子落好之后，把 XA 的钩子全部摘下来保存，
+	之后盯住 XA 子弹追踪的配置表 cfg（getgc 找到）：
+	  - cfg.Enabled == false → 全部恢复原始实现（零钩子开销）
+	  - cfg.Enabled == true  → 只装 cfg.Method 需要的“最小守卫”：
+	      * namecall 守卫：只拦 getnamecallmethod() == cfg.Method
+	      * index 守卫：只拦对应属性（Camera.CFrame / Mouse.Hit/Target / Attachment.WorldCFrame）
+	      * 对应 C 函数：只重新挂该 Method 的那一个
+	守卫不命中时直接调用原始实现；命中时才转给保存的 XA wrapper。
+	自动加载，无 UI 开关。
+	运行时对象：getgenv().__XA_TRACKGUARD
+]]
+
+local VERSION = "1.1"
+do
+	local prev = getgenv().__XA_TRACKGUARD
+	if type(prev) == "table" and prev.version == VERSION then
+		return prev
+	end
+end
+
+local M = {}
+M.version = VERSION
+M.stats = {
+	captured = false,
+	wrappers = 0,
+	enabled = false,
+	method = nil,
+	installed = "raw",
+	cfgFound = false,
+	lastErr = nil,
+}
+M.cfg = { pollInterval = 0.15 }
+
+local NAMECALL_METHODS = {
+	Raycast = true,
+	FindPartOnRay = true,
+	FindPartOnRayWithIgnoreList = true,
+	FindPartOnRayWithWhitelist = true,
+	ScreenPointToRay = true,
+	ViewportPointToRay = true,
+}
+local INDEX_METHODS = {
+	["Mouse.Hit/Target"] = true,
+	["Camera.CFrame"] = true,
+	["Attachment.WorldCFrame"] = true,
+}
+
+local function isFn(v)
+	return type(v) == "function"
+end
+
+-- C 函数引用：对象身份不会因 hookmetamethod / hookfunction 而改变
+local mt = getrawmetatable(game)
+local rawNc = rawget(mt, "__namecall")
+local rawIdx = rawget(mt, "__index")
+local camera = workspace.CurrentCamera
+
+-- 如果加载时 XA 的钩子已经在（旧会话残留/重复加载），不能把已钩的当 raw，直接退出
+do
+	local hookedNow = false
+	pcall(function()
+		hookedNow = isfunctionhooked(Ray.new) == true
+	end)
+	if hookedNow then
+		M.stats.lastErr = "检测到 XA 钩子已存在，请重进一局后再加载脚本"
+		getgenv().__XA_TRACKGUARD = M
+		warn("[XA-TG] " .. M.stats.lastErr)
+		return M
+	end
+end
+
+local function safeGet(tbl, key)
+	local ok, v = pcall(function() return tbl[key] end)
+	if ok then return v end
+	return nil
+end
+
+local cfuncs = {
+	["Ray.new"] = { fn = Ray.new },
+	["Raycast"] = { fn = safeGet(workspace, "Raycast") },
+	["FindPartOnRay"] = { fn = safeGet(workspace, "FindPartOnRay") },
+	["FindPartOnRayWithIgnoreList"] = { fn = safeGet(workspace, "FindPartOnRayWithIgnoreList") },
+	["FindPartOnRayWithWhitelist"] = { fn = safeGet(workspace, "FindPartOnRayWithWhitelist") },
+	["ScreenPointToRay"] = { fn = camera and safeGet(camera, "ScreenPointToRay") },
+	["ViewportPointToRay"] = { fn = camera and safeGet(camera, "ViewportPointToRay") },
+}
+for name, e in pairs(cfuncs) do
+	if not isFn(e.fn) then
+		e.fn = nil
+	end
+end
+
+local xaNc, xaIdx = nil, nil
+local rawNcPrev, rawIdxPrev = nil, nil
+local cfg = nil
+local captured = false
+
+local function allCHooked()
+	for _, e in pairs(cfuncs) do
+		if e.fn and not isfunctionhooked(e.fn) then
+			return false
+		end
+	end
+	return true
+end
+
+local function findCfg()
+	local ok, gc = pcall(getgc, true)
+	if not ok or type(gc) ~= "table" then return nil end
+	for i = 1, #gc do
+		local o = gc[i]
+		if type(o) == "table" then
+			local method = rawget(o, "Method")
+			if type(method) == "string"
+				and type(rawget(o, "Enabled")) == "boolean"
+				and type(rawget(o, "HitChance")) == "number"
+				and rawget(o, "TracerOrigin") ~= nil
+				and type(rawget(o, "Wallbang")) == "boolean" then
+				return o
+			end
+		end
+	end
+	return nil
+end
+
+local function capture()
+	if captured then return true end
+	-- 关键：hookmetamethod 是原地 hook 那个 C 函数对象，metatable 条目对象身份不变，
+	-- 只能靠 isfunctionhooked 判断 XA 是否已经装好钩子。
+	local hookedNc, hookedIdx = false, false
+	pcall(function()
+		hookedNc = isfunctionhooked(rawNc) == true
+		hookedIdx = isfunctionhooked(rawIdx) == true
+	end)
+	if not (hookedNc and hookedIdx) then return false end
+	if not allCHooked() then return false end
+
+	-- 抓 C 函数壳：hookfunction 拿上一层可调用副本（XA wrapper），然后 restore 回 raw
+	local wrappers = 0
+	for name, e in pairs(cfuncs) do
+		if e.fn then
+			local ok, prev = pcall(hookfunction, e.fn, function() end)
+			if ok and prev ~= nil then
+				e.xa = prev
+				pcall(restorefunction, e.fn)
+				wrappers = wrappers + 1
+			end
+		end
+	end
+
+	-- 抓元方法壳：hookmetamethod 返回上一层 callable（XA wrapper），然后 restore 回 raw
+	local okN, prevN = pcall(hookmetamethod, game, "__namecall", function() end)
+	pcall(restorefunction, rawNc)
+	if okN and prevN ~= nil then
+		xaNc = prevN
+	end
+
+	local okI, prevI = pcall(hookmetamethod, game, "__index", function() end)
+	pcall(restorefunction, rawIdx)
+	if okI and prevI ~= nil then
+		xaIdx = prevI
+	end
+
+	cfg = findCfg()
+	captured = true
+	M.stats.captured = true
+	M.stats.wrappers = wrappers
+	M.stats.cfgFound = cfg ~= nil
+	print(string.format("[XA-TG] 子弹追踪钩子已接管：捕获 %d 个 C wrapper，元方法 wrapper=%s/%s，cfg%s",
+		wrappers, tostring(xaNc ~= nil), tostring(xaIdx ~= nil), cfg and "已找到" or "未找到"))
+	return true
+end
+
+local function guardNc(self, ...)
+	local c = cfg
+	if c ~= nil and c.Enabled == true and getnamecallmethod() == c.Method and xaNc ~= nil then
+		return xaNc(self, ...)
+	end
+	return rawNcPrev(self, ...)
+end
+
+local function guardIdx(self, key)
+	local c = cfg
+	if c ~= nil and c.Enabled == true then
+		local m = c.Method
+		if m == "Camera.CFrame" then
+			if self == camera and (key == "CFrame" or key == "CoordinateFrame" or key == "WorldCFrame") then
+				return xaIdx(self, key)
+			end
+		elseif m == "Mouse.Hit/Target" then
+			if typeof(self) == "Mouse" and type(key) == "string" then
+				local lk = string.lower(key)
+				if lk == "target" or lk == "hit" or lk == "unitray" then
+					return xaIdx(self, key)
+				end
+			end
+		elseif m == "Attachment.WorldCFrame" then
+			if key == "WorldCFrame" then
+				return xaIdx(self, key)
+			end
+		end
+	end
+	return rawIdxPrev(self, key)
+end
+
+local curNcOn = false
+local curIdxOn = false
+local curFnName = nil
+
+-- 开：hookmetamethod 会返回“上一层的 callable”（即 raw），保存给 guard 做兜底
+-- 关：restorefunction 直接回到 raw
+local function setNc(on)
+	if curNcOn == on then return end
+	if on then
+		if xaNc == nil then return end
+		local ok, prev = pcall(hookmetamethod, game, "__namecall", guardNc)
+		if not ok or type(prev) ~= "function" then
+			M.stats.lastErr = "hookmetamethod __namecall 失败: " .. tostring(prev)
+			return
+		end
+		rawNcPrev = prev
+		curNcOn = true
+	else
+		pcall(restorefunction, rawNc)
+		rawNcPrev = nil
+		curNcOn = false
+	end
+end
+
+local function setIdx(on)
+	if curIdxOn == on then return end
+	if on then
+		if xaIdx == nil then return end
+		local ok, prev = pcall(hookmetamethod, game, "__index", guardIdx)
+		if not ok or type(prev) ~= "function" then
+			M.stats.lastErr = "hookmetamethod __index 失败: " .. tostring(prev)
+			return
+		end
+		rawIdxPrev = prev
+		curIdxOn = true
+	else
+		pcall(restorefunction, rawIdx)
+		rawIdxPrev = nil
+		curIdxOn = false
+	end
+end
+
+local function apply()
+	if not captured then return end
+	if cfg == nil then
+		cfg = findCfg()
+		M.stats.cfgFound = cfg ~= nil
+		if cfg == nil then return end
+	end
+	camera = workspace.CurrentCamera
+	local en = cfg.Enabled == true
+	local method = tostring(cfg.Method)
+	M.stats.enabled = en
+	M.stats.method = method
+
+	local wantNc = en and NAMECALL_METHODS[method] == true
+	local wantIdx = en and INDEX_METHODS[method] == true
+	local ent = en and cfuncs[method] or nil
+
+	pcall(setNc, wantNc)
+	pcall(setIdx, wantIdx)
+
+	local wantFn = ent and method or nil
+	if curFnName ~= wantFn then
+		if curFnName then
+			local old = cfuncs[curFnName]
+			if old and old.fn then pcall(restorefunction, old.fn) end
+			curFnName = nil
+		end
+		if ent and ent.fn and ent.xa then
+			local ok = pcall(hookfunction, ent.fn, ent.xa)
+			if ok then curFnName = method end
+		end
+	end
+
+	if en then
+		M.stats.installed = (wantNc and "nc+" or "") .. (wantIdx and "idx+" or "") .. (curFnName and ("fn:" .. curFnName) or "")
+	else
+		M.stats.installed = "raw"
+	end
+end
+
+task.spawn(function()
+	while not captured do
+		task.wait(M.cfg.pollInterval)
+		local ok, err = pcall(capture)
+		if not ok then M.stats.lastErr = tostring(err) end
+	end
+	while true do
+		task.wait(M.cfg.pollInterval)
+		local ok, err = pcall(apply)
+		if not ok then M.stats.lastErr = tostring(err) end
+	end
+end)
+
+M.getState = function()
+	return {
+		captured = captured,
+		cfgFound = cfg ~= nil,
+		enabled = cfg and cfg.Enabled,
+		method = cfg and cfg.Method,
+		installed = M.stats.installed,
+	}
+end
+
+getgenv().__XA_TRACKGUARD = M
+return M
+]==]
+
 __DAWG_MODULES["dawg/quick_swap.lua"] = [==[
 --[[ 秒切枪 v2.6
 	开关：XA 实用页「秒切枪」
@@ -27650,6 +28320,182 @@ end
 
 getgenv().__XA_QUICKSWAP = M
 
+return M
+]==]
+
+__DAWG_MODULES["dawg/esp_npc_color.lua"] = [==[
+--[[ NPC透视调色盘即时预览 v1.1
+	问题：XA 的「NPC透视」调色盘（内嵌 Library/Lua_Ware.lua 的 Colorpicker）拖动时只刷新
+	ColorPicker.Main.NewDisplayFrame，确认时才把 ColorPreview 改成新颜色并触发颜色回调（状态
+	0xF69，只把颜色写进 XA 内部变量 Q[yu]，不调用 ESPLibrary.Update）。
+	本模块：
+	  - 调色盘打开且拖动后（NewDisplayFrame 颜色与打开时不同）：每 0.05s 把最新颜色
+	    ESPLibrary.Update("NPC", { Color = NewDisplayFrame.BackgroundColor3 }) → 实时预览；
+	  - 没拖过 / 取消 / 关闭调色盘：目标回落到 ColorPreview.BackgroundColor3（上次确认色）→ 自动回滚；
+	  - 确认后 XA 会把 ColorPreview 更新为新色，模块继续按 ColorPreview 保持该色。
+	自动加载，无 UI 开关。运行时对象：getgenv().__XA_ESPCOLOR（version 1.1）
+]]
+
+local Players = game:GetService("Players")
+
+local VERSION = "1.1"
+do
+	local prev = getgenv().__XA_ESPCOLOR
+	if type(prev) == "table" and prev.version == VERSION then
+		return prev
+	end
+end
+
+local M = {}
+M.version = VERSION
+M.cfg = { interval = 0.05, tag = "NPC" }
+M.stats = { polls = 0, updates = 0, lastColor = nil, err = nil, mode = "idle", baseline = nil }
+
+local cachedGui, cachedPreview
+local activePicker, activeNewDisplay, pickerArmed = nil, nil, false
+
+local function getRoots()
+	local roots = {}
+	pcall(function()
+		if typeof(gethui) == "function" then
+			local h = gethui()
+			if h then roots[#roots + 1] = h end
+		end
+	end)
+	pcall(function() roots[#roots + 1] = game:GetService("CoreGui") end)
+	local lp = Players.LocalPlayer
+	local pg = lp and lp:FindFirstChild("PlayerGui")
+	if pg then roots[#roots + 1] = pg end
+	return roots
+end
+
+local function findGui()
+	if cachedGui and cachedGui.Parent then return cachedGui end
+	cachedGui = nil
+	for _, root in ipairs(getRoots()) do
+		if root then
+			local g = root:FindFirstChild("XA_LuaWare")
+			if not g then
+				local rg = root:FindFirstChild("RobloxGui")
+				if rg then g = rg:FindFirstChild("XA_LuaWare") end
+			end
+			if g then
+				cachedGui = g
+				return g
+			end
+		end
+	end
+	return nil
+end
+
+local function findPreview()
+	if cachedPreview and cachedPreview.Parent then return cachedPreview end
+	cachedPreview = nil
+	local gui = findGui()
+	if not gui then return nil end
+	for _, s in ipairs(gui:GetDescendants()) do
+		if s:IsA("TextLabel") and s.Name == "SectionText" and s.Text:find("NPC透视", 1, true) then
+			local parent = s.Parent
+			local objs = parent and parent:FindFirstChild("Objs")
+			local cm = objs and objs:FindFirstChild("ColorModule")
+			local pv = cm and cm:FindFirstChild("ColorPreview", true)
+			if pv and pv:IsA("Frame") then
+				cachedPreview = pv
+				return pv
+			end
+		end
+	end
+	return nil
+end
+
+local function findPicker()
+	if activePicker and activePicker.Parent then return activePicker end
+	activePicker, activeNewDisplay, pickerArmed = nil, nil, false
+	for _, root in ipairs(getRoots()) do
+		if root then
+			local cp = root:FindFirstChild("ColorPicker")
+			if not cp then
+				local rg = root:FindFirstChild("RobloxGui")
+				if rg then cp = rg:FindFirstChild("ColorPicker") end
+			end
+			if cp and cp:IsA("ScreenGui") then
+				activePicker = cp
+				return cp
+			end
+		end
+	end
+	return nil
+end
+
+local function pickerPreview()
+	local main = activePicker and activePicker:FindFirstChild("Main")
+	local nd = main and main:FindFirstChild("NewDisplayFrame")
+	if not (nd and nd:IsA("Frame")) then return nil end
+	if activeNewDisplay ~= nd then
+		activeNewDisplay = nd
+		pickerArmed = false
+		M.stats.baseline = nd.BackgroundColor3
+	end
+	local col = nd.BackgroundColor3
+	if not pickerArmed and M.stats.baseline and col ~= M.stats.baseline then
+		pickerArmed = true
+	end
+	if pickerArmed then return col end
+	return nil
+end
+
+local function tick()
+	local lib = getgenv().ESPLibrary
+	if type(lib) ~= "table" or type(lib.Update) ~= "function" or type(lib.ESP) ~= "table" then return end
+	local target, mode
+	local cp = findPicker()
+	if cp then
+		local live = pickerPreview()
+		if live then
+			target, mode = live, "preview"
+		else
+			local pv = findPreview()
+			if pv then target, mode = pv.BackgroundColor3, "hold" end
+		end
+	else
+		local pv = findPreview()
+		if pv then target, mode = pv.BackgroundColor3, "confirmed" end
+	end
+	if not target then return end
+	local tag = M.cfg.tag
+	local need = false
+	for _, e in ipairs(lib.ESP) do
+		local st = e.Settings
+		if st and st.Tag == tag and st.Color ~= target then
+			need = true
+			break
+		end
+	end
+	if not need then return end
+	lib.Update(tag, { Color = target })
+	M.stats.updates = M.stats.updates + 1
+	M.stats.lastColor = target
+	M.stats.mode = mode
+end
+
+local running = true
+function M.stop()
+	running = false
+end
+
+task.spawn(function()
+	while running do
+		task.wait(M.cfg.interval)
+		local ok, err = pcall(tick)
+		if not ok then
+			M.stats.err = tostring(err)
+		end
+		M.stats.polls = M.stats.polls + 1
+	end
+end)
+
+M.poll = tick
+getgenv().__XA_ESPCOLOR = M
 return M
 ]==]
 
@@ -28200,7 +29046,59 @@ pcall(function()
 					end)
 					print("[XA] 秒切枪开关已就位")
 				end
+				if not __lzHas(objsUtil, "地雷高亮") then
+					local __mhMod = nil
+					local function __mhGet()
+						if __mhMod then return __mhMod end
+						local ok, m = pcall(function()
+							return __dawgLoadModule("dawg/mine_highlight.lua", "@XA_MINEHIGHLIGHT")
+						end)
+						if ok and type(m) == "table" then
+							__mhMod = m
+							return m
+						end
+						return nil
+					end
+					__lzMakeToggle(objsUtil, "地雷高亮", function(on)
+						local m = __mhGet()
+						if not m then return end
+						pcall(function() m.setEnabled(on and true or false) end)
+					end)
+					print("[XA] 地雷高亮开关已就位")
+				end
 
+				local __bsMod = nil
+				local function __bsGet()
+					if __bsMod then return __bsMod end
+					local ok, m = pcall(function()
+						return __dawgLoadModule("dawg/bullet_spawn.lua", "@XA_BULLETSPAWN")
+					end)
+					if ok and type(m) == "table" then
+						__bsMod = m
+						return m
+					end
+					return nil
+				end
+				if not __lzHas(objsUtil, "子弹发射点") then
+					__lzMakeToggle(objsUtil, "子弹发射点", function(on)
+						local m = __bsGet()
+						if not m then return end
+						pcall(function() m.setEnabled(on and true or false) end)
+					end)
+					print("[XA] 子弹发射点开关已就位")
+				end
+				if not __lzHas(objsUtil, "上移") then
+					local function __bsOff(key, label)
+						__lzMakeSlider(objsUtil, label, -20, 20, 0, function(v)
+							local m = __bsGet()
+							if m and m.setOffset then pcall(m.setOffset, key, v) end
+						end)
+					end
+					__bsOff("up", "上移")
+					__bsOff("forward", "前移")
+					__bsOff("right", "右移")
+					print("[XA] 子弹发射点偏移滑块已就位")
+				end
 				-- 新开关插入后，按 XA 自己的公式重算 Section 高度和 Tab CanvasSize
 				local function __fixHeight()
 					-- 1) 每个 Section：36 + Objs 内容高度 + 8
@@ -28267,6 +29165,26 @@ task.spawn(function()
 		print("[XA] 载具锁定支持已启动（子弹追踪可锁定直升机）")
 	end
 end)
+
+-- ============ 子弹追踪加速旁路（自动加载，无开关）============
+do
+	local __tgOk, __tgMod = pcall(__dawgLoadModule, "dawg/track_guard.lua", "@XA_TRACKGUARD")
+	if not __tgOk then
+		warn("[XA] 子弹追踪旁路加载失败: " .. tostring(__tgMod):sub(1, 160))
+	elseif __tgMod == nil then
+		warn("[XA] 子弹追踪旁路加载失败")
+	end
+end
+
+-- ============ NPC透视调色盘即时生效（自动加载，无开关）============
+do
+	local __ecOk, __ecMod = pcall(__dawgLoadModule, "dawg/esp_npc_color.lua", "@XA_ESPCOLOR")
+	if not __ecOk then
+		warn("[XA] NPC透视调色盘同步加载失败: " .. tostring(__ecMod):sub(1, 160))
+	elseif __ecMod == nil then
+		warn("[XA] NPC透视调色盘同步加载失败")
+	end
+end
 
 if not __xaOk then error(__xaRes) end
 return __xaRes
