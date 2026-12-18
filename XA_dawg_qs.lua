@@ -28509,7 +28509,7 @@ return M
 ]==]
 
 __DAWG_MODULES["dawg/expose_trace.lua"] = [==[
--- expose_trace.lua — 暴露部位子弹追踪（接管思路 B）v1.1
+-- expose_trace.lua — 暴露部位子弹追踪（接管思路 B）v1.3
 -- 思路 B：不挂隐藏部件、不改 XA 的 cfg.AimPart；自己选目标 + 自己算暴露点，
 -- 在 __namecall 里把子弹步进射线（FPS.Bullet 栈的 workspace:Raycast）的方向改到暴露点。
 --
@@ -28519,11 +28519,16 @@ __DAWG_MODULES["dawg/expose_trace.lua"] = [==[
 -- v1.1：开启时自动把 XA「子弹追踪」的 cfg.Enabled 关掉，并等 track_guard 摘回 raw
 --       之后再挂我们的 __namecall 钩子；关闭时恢复 XA 子弹追踪原来的开关状态。
 --       （旧版需要手动关 XA 子弹追踪，否则 XA 的钩子在下层把方向改回它自己的点。）
+-- v1.2/v1.3：选目标绑定 XA 自瞄的 FOV 设置 —— 圆心按 AimCfg.FovPosition（"准星"=屏幕中心 /
+--       其他=GetMouseLocation），只选「头部投影落在 FOV 圆内」的目标，取离圆心最近；
+--       v1.3：FOV 半径（XA 的 FOV 圆是 Drawing 对象，无表字段）改读 FOV Section 的
+--       「大小」滑块 SliderValue 文本（0.3s 缓存，实时跟滑块变化）；
+--       采样点的"离准星最近"同样以该圆心为基准。FOV 圈外不再选、不连线。
 --
--- 选点规则同 expose_aim：头任一点可见 -> 头；否则任一受击部位可见 -> 离准星最近的
+-- 选点规则同 expose_aim：头任一点可见 -> 头；否则任一受击部位可见 -> 离圆心最近的
 -- 可见命中点；全挡 -> 不计算，方向落到目标头部中心（等同默认锁头）。
 
-local VERSION = "1.1"
+local VERSION = "1.3"
 local EXIST = getgenv().__XA_EXPOSETRACE
 if type(EXIST) == "table" and EXIST.version == VERSION then
     return EXIST
@@ -28531,6 +28536,7 @@ end
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
 
 local HEAD_PARTS = { "Head", "FaceHitBox", "HeadTopHitBox" }
 local BODY_PARTS = {
@@ -28753,12 +28759,56 @@ local function exposedWorld(r)
     return nil
 end
 
-local function pickTarget(cam, ch, maxDist)
+-- FOV 大小：XA 的 FOV 圆是 Drawing 对象（读不到字段），实际值读 FOV Section 的「大小」滑块文本
+local fovRadiusUi, fovRadiusAt = nil, -100
+local function readFovRadiusUi()
+    local now = os.clock()
+    if fovRadiusUi and now - fovRadiusAt < 0.3 then return fovRadiusUi end
+    fovRadiusAt = now
+    local ok, v = pcall(function()
+        local cg = game:GetService("CoreGui")
+        local gui = cg.RobloxGui:FindFirstChild("XA_LuaWare")
+        if not gui then return nil end
+        for _, d in ipairs(gui:GetDescendants()) do
+            if d.Name == "Section" then
+                local lbl = d:FindFirstChild("SectionText")
+                if lbl and lbl:IsA("TextLabel") and lbl.Text == "FOV" then
+                    local objs = d:FindFirstChild("Objs")
+                    if not objs then return nil end
+                    for _, sm in ipairs(objs:GetChildren()) do
+                        if sm.Name == "SliderModule" then
+                            local back = sm:FindFirstChild("SliderBack")
+                            if back and back:IsA("TextButton") and string.find(back.Text, "大小", 1, true) then
+                                local tb = sm:FindFirstChild("SliderValue", true)
+                                if tb and tb:IsA("TextBox") then return tonumber(tb.Text) end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return nil
+    end)
+    if ok and type(v) == "number" then fovRadiusUi = v else fovRadiusUi = nil end
+    return fovRadiusUi
+end
+
+-- FOV 圆心：与 XA 自瞄一致，FovPosition=="准星" 取屏幕中心，否则取鼠标位置
+local function fovCenter(cam, fovPos)
+    local vs = cam.ViewportSize
+    if fovPos ~= "准星" then
+        local ok, p = pcall(function() return UserInputService:GetMouseLocation() end)
+        if ok and typeof(p) == "Vector2" then return p end
+    end
+    return Vector2.new(vs.X / 2, vs.Y / 2)
+end
+
+-- 目标筛选：距离 ≤ MaxDistance 且头部屏幕投影落在 FOV 圆内（圆心 center、半径 radius）
+local function pickTarget(cam, ch, maxDist, center, radius)
     local head = ch:FindFirstChild("Head")
     local origin = (head and head.Position) or cam.CFrame.Position
-    local vs = cam.ViewportSize
-    local cx, cy = vs.X / 2, vs.Y / 2
     local best, bestD = nil, math.huge
+    local r2 = radius * radius
     for _, m in ipairs(models) do
         local h = m:FindFirstChildOfClass("Humanoid")
         local hd = m:FindFirstChild("Head")
@@ -28766,9 +28816,10 @@ local function pickTarget(cam, ch, maxDist)
             local dist = (hd.Position - origin).Magnitude
             if dist <= maxDist then
                 local vp, on = cam:WorldToViewportPoint(hd.Position)
-                if on and vp.Z > 0 and vp.X >= -100 and vp.X <= vs.X + 100 and vp.Y >= -100 and vp.Y <= vs.Y + 100 then
-                    local d = (vp.X - cx) ^ 2 + (vp.Y - cy) ^ 2
-                    if d < bestD then bestD, best = d, m end
+                if on and vp.Z > 0 then
+                    local dx, dy = vp.X - center.X, vp.Y - center.Y
+                    local d = dx * dx + dy * dy
+                    if d <= r2 and d < bestD then bestD, best = d, m end
                 end
             end
         end
@@ -28787,7 +28838,20 @@ local function tick(dt)
     if not head then return end
     local cfg = findCfg()
     local maxDist = 1000
-    if cfg and tonumber(rawget(cfg, "MaxDistance")) then maxDist = tonumber(rawget(cfg, "MaxDistance")) end
+    local fovRadius = nil
+    local fovPos = nil
+    if cfg then
+        local md = tonumber(rawget(cfg, "MaxDistance"))
+        if md then maxDist = md end
+        fovPos = rawget(cfg, "FovPosition")
+    end
+    fovRadius = readFovRadiusUi()
+    if not fovRadius then
+        local rd = cfg and tonumber(rawget(cfg, "Radius"))
+        fovRadius = rd or 80
+    end
+    M.stats.fovRadius = fovRadius
+    local center = fovCenter(cam, fovPos)
 
     rescanAcc = rescanAcc + dt
     if rescanAcc >= M.cfg.rescan or #models == 0 then
@@ -28795,7 +28859,7 @@ local function tick(dt)
         models = collectModels()
     end
 
-    local tgt = pickTarget(cam, ch, maxDist)
+    local tgt = pickTarget(cam, ch, maxDist, center, fovRadius)
     if tgt ~= target then
         target = tgt
         rec = {}
@@ -28820,8 +28884,7 @@ local function tick(dt)
 
     local origin = head.Position
     local params = makeParams(ch)
-    local vs = cam.ViewportSize
-    local cx, cy = vs.X / 2, vs.Y / 2
+    local cx, cy = center.X, center.Y
 
     local still = false
     local w = exposedWorld(rec)
